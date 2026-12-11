@@ -144,6 +144,21 @@ use crate::sim::world::{
 const DO_READY: i32 = 0;
 const DO_SHOVEL: i32 = 38;
 
+/// Maximum terrain elevation difference (in levels) considered the same
+/// ground level for slave harvesting, short-scan checks, and Slave Miner
+/// deployment (matching `find_nearby_cell`'s `check_height` gate `|delta| < 2`).
+const MAX_DEPLOY_ELEVATION_DELTA: i16 = 1;
+
+/// Whether `terrain` spans more than [`MAX_DEPLOY_ELEVATION_DELTA`] levels, so
+/// cliff/elevated-crossing separation is possible. Flat maps stay on the single
+/// native scan/search pass with zero extra Dummy/zone work.
+fn terrain_has_cliff_elevation(terrain: Option<&ResolvedTerrainGrid>) -> bool {
+    terrain.is_some_and(|grid| {
+        i16::from(grid.level_span_max()) - i16::from(grid.level_span_min())
+            > MAX_DEPLOY_ELEVATION_DELTA
+    })
+}
+
 /// The manager's own state (`SlaveManagerClass+0x5C`, jump table `0x006B0238`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ManagerState {
@@ -691,30 +706,45 @@ impl Simulation {
                         rules.general.slave_miner_slave_scan,
                     ),
                 );
-                let native = crate::sim::miner::ore_scan::scan_for_tiberium(
-                    self.playfield_bounds(),
-                    self.playfield_size_height(),
-                    &self.substrate.occupancy,
-                    &self.substrate.raw_cell_occupation,
-                    &self.substrate.entities,
-                    &self.substrate.slave_managers,
-                    &self.interner,
-                    &self.terrain_objects,
-                    &self.session,
-                    &self.debug_tools,
-                    &self.object_placement_scope,
-                    &self.fog,
-                    &self.house_alliances,
-                    &*self.team_script_vm,
-                    &self.houses,
-                    &self.map,
-                    &self.ares_firestorm,
-                    rules,
-                    registry,
-                    crate::sim::miner::ore_scan::HarvestField::Ore,
-                    slave,
-                    range,
-                )?;
+                let scan_slave = |max_level_diff| {
+                    crate::sim::miner::ore_scan::scan_for_tiberium_within_elevation(
+                        self.playfield_bounds(),
+                        self.playfield_size_height(),
+                        &self.substrate.occupancy,
+                        &self.substrate.raw_cell_occupation,
+                        &self.substrate.entities,
+                        &self.substrate.slave_managers,
+                        &self.interner,
+                        &self.terrain_objects,
+                        &self.session,
+                        &self.debug_tools,
+                        &self.object_placement_scope,
+                        &self.fog,
+                        &self.house_alliances,
+                        &*self.team_script_vm,
+                        &self.houses,
+                        &self.map,
+                        &self.ares_firestorm,
+                        rules,
+                        registry,
+                        crate::sim::miner::ore_scan::HarvestField::Ore,
+                        slave,
+                        range,
+                        max_level_diff,
+                    )
+                };
+                // On maps with cliffs, prefer ore on the slave's own elevation
+                // band before falling back to an unrestricted scan so slaves do
+                // not take a long detour around a cliff when ore lies on their
+                // own level.
+                let native = if terrain_has_cliff_elevation(self.map.resolved_terrain.as_ref()) {
+                    match scan_slave(Some(MAX_DEPLOY_ELEVATION_DELTA))? {
+                        Some(cell) => Some(cell),
+                        None => scan_slave(None)?,
+                    }
+                } else {
+                    scan_slave(None)?
+                };
                 // Wasm module `HarvestCell` on the scan's answer
                 // (`ext_modules::control`).
                 let answer = harvest_cell_ask(&self.trigger_runtime, slave, native)
@@ -776,12 +806,16 @@ impl Simulation {
                 let cell = (entity.position.rx(), entity.position.ry());
                 let driving = entity.navigation.nav_com().is_some();
                 // 0x006AF7F8: Tiberium land under the slave (0x00487DF0).
-                if crate::sim::miner::ore_scan::cell_is_tiberium_land(
-                    self.map.resolved_terrain.as_ref(),
-                    self.map.overlay_grid.as_ref(),
-                    registry,
-                    cell,
-                ) {
+                // A slave walking on an elevated bridge deck is above the ground
+                // plane and must not dig ore four levels beneath the deck.
+                if !entity.on_bridge()
+                    && crate::sim::miner::ore_scan::cell_is_tiberium_land(
+                        self.map.resolved_terrain.as_ref(),
+                        self.map.overlay_grid.as_ref(),
+                        registry,
+                        cell,
+                    )
+                {
                     self.substrate.slave_start_harvest(slave);
                     node.state = SlaveState::Harvesting;
                 } else if !driving {
@@ -822,12 +856,14 @@ impl Simulation {
                         self.apply_call_follow_ups(rules, frame_effects);
                     }
                     node.state = SlaveState::Returning;
-                } else if !crate::sim::miner::ore_scan::cell_is_tiberium_land(
-                    self.map.resolved_terrain.as_ref(),
-                    self.map.overlay_grid.as_ref(),
-                    registry,
-                    cell,
-                ) {
+                } else if entity.on_bridge()
+                    || !crate::sim::miner::ore_scan::cell_is_tiberium_land(
+                        self.map.resolved_terrain.as_ref(),
+                        self.map.overlay_grid.as_ref(),
+                        registry,
+                        cell,
+                    )
+                {
                     // 0x00522D20: Queue_Mission(Guard, 0).
                     self.substrate
                         .queue_slave_mission(slave, MissionType::Guard);
@@ -1055,6 +1091,7 @@ impl Simulation {
         let unit = owner.category() == EntityCategory::Unit;
         let driving = owner.navigation.nav_com().is_some();
         let deploy_pending = owner.seldom.mcv_deploy_pending.is_pending();
+        let unloading = owner.mission.effective().known() == Some(MissionType::Unload);
         let guarding = owner.mission.current().known() == Some(MissionType::Guard);
         let constructing_or_selling = owner.constructing_or_selling();
         let built = !owner.in_construction_bstate();
@@ -1177,6 +1214,25 @@ impl Simulation {
                     self.substrate
                         .set_manager_state(master, ManagerState::Ready, now);
                 } else if !driving {
+                    // If a Slave Miner stopped prematurely on a cliff/elevated
+                    // crossing (e.g., traffic-jammed on a bridgehead) while
+                    // harvestable ore exists on another elevation with a
+                    // same-elevation deploy site, re-scan instead of deploying
+                    // on the elevated crossing where its slaves cannot reach
+                    // the ore field.
+                    if !deploy_pending
+                        && !unloading
+                        && self.travelling_stopped_off_ore_elevation(master, rules, registry)?
+                    {
+                        self.substrate
+                            .set_manager_state(master, ManagerState::Scanning, i32::MAX);
+                        if self.substrate.slave_manager(master).is_some() {
+                            self.substrate.update_slave_manager(master, |manager| {
+                                manager.ai_timer.start(now, 30)
+                            });
+                        }
+                        return Ok(());
+                    }
                     presume_master_deployed(&mut self.substrate, master);
                     if !self.deploy_mcv(master, rules, registry, frame_effects) {
                         self.substrate
@@ -1236,7 +1292,15 @@ impl Simulation {
                         rules.general.slave_miner_short_scan,
                     ),
                 );
-                let native = crate::sim::miner::ore_scan::scan_for_tiberium(
+                // On maps with cliffs, a deployed refinery's short scan only
+                // counts ore on its own elevation band so a refinery sitting on
+                // an elevated crossing/cliff above an ore valley relocates down
+                // to the ore field instead of treating cliff-separated ore as
+                // nearby.
+                let short_level_diff =
+                    terrain_has_cliff_elevation(self.map.resolved_terrain.as_ref())
+                        .then_some(MAX_DEPLOY_ELEVATION_DELTA);
+                let native = crate::sim::miner::ore_scan::scan_for_tiberium_within_elevation(
                     self.playfield_bounds(),
                     self.playfield_size_height(),
                     &self.substrate.occupancy,
@@ -1259,6 +1323,7 @@ impl Simulation {
                     crate::sim::miner::ore_scan::HarvestField::Ore,
                     master,
                     short,
+                    short_level_diff,
                 )?;
                 // Wasm module `HarvestCell` on each scan's answer
                 // (`ext_modules::control`).
@@ -1355,6 +1420,152 @@ impl Simulation {
         }
         Ok(())
     }
+
+    /// Whether a `Travelling` Slave Miner stopped driving on a different cliff
+    /// elevation from the nearest ore field while a same-elevation deploy spot
+    /// exists within slave range of that field. Always `false` on flat maps.
+    fn travelling_stopped_off_ore_elevation(
+        &mut self,
+        master: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+    ) -> Result<bool, TiberiumImageError> {
+        if !terrain_has_cliff_elevation(self.map.resolved_terrain.as_ref()) {
+            return Ok(false);
+        }
+        let Some(owner) = self.substrate.entities.get(master) else {
+            return Ok(false);
+        };
+        let own = (owner.position.rx(), owner.position.ry());
+        let own_on_bridge = owner.on_bridge();
+        let object = entity_object_type(&self.interner, owner, rules);
+        let short =
+            crate::sim::miner::ore_scan::scan_cells(crate::sim::miner::ore_scan::harvester_value(
+                object,
+                crate::sim::miner::ore_scan::HarvesterKey::ShortScan,
+                rules.general.slave_miner_short_scan,
+            ));
+        let long =
+            crate::sim::miner::ore_scan::scan_cells(crate::sim::miner::ore_scan::harvester_value(
+                object,
+                crate::sim::miner::ore_scan::HarvesterKey::LongScan,
+                rules.general.slave_miner_long_scan,
+            ));
+        let short_native = crate::sim::miner::ore_scan::scan_for_tiberium_within_elevation(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
+            &self.substrate.slave_managers,
+            &self.interner,
+            &self.terrain_objects,
+            &self.session,
+            &self.debug_tools,
+            &self.object_placement_scope,
+            &self.fog,
+            &self.house_alliances,
+            &*self.team_script_vm,
+            &self.houses,
+            &self.map,
+            &self.ares_firestorm,
+            rules,
+            registry,
+            crate::sim::miner::ore_scan::HarvestField::Ore,
+            master,
+            short,
+            Some(MAX_DEPLOY_ELEVATION_DELTA),
+        )?;
+        let short_answer = harvest_cell_ask(&self.trigger_runtime, master, short_native)
+            .and_then(|ask| self.decide(rules, ask).answer);
+        if harvest_cell_answer(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            short_native,
+            short_answer,
+        )
+        .is_some()
+        {
+            return Ok(false);
+        }
+        let long_native = crate::sim::miner::ore_scan::scan_for_tiberium(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
+            &self.substrate.slave_managers,
+            &self.interner,
+            &self.terrain_objects,
+            &self.session,
+            &self.debug_tools,
+            &self.object_placement_scope,
+            &self.fog,
+            &self.house_alliances,
+            &*self.team_script_vm,
+            &self.houses,
+            &self.map,
+            &self.ares_firestorm,
+            rules,
+            registry,
+            crate::sim::miner::ore_scan::HarvestField::Ore,
+            master,
+            long,
+        )?;
+        let long_answer = harvest_cell_ask(&self.trigger_runtime, master, long_native)
+            .and_then(|ask| self.decide(rules, ask).answer);
+        let Some(field) = harvest_cell_answer(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            long_native,
+            long_answer,
+        ) else {
+            return Ok(false);
+        };
+        let terrain = self.map.resolved_terrain.as_ref();
+        if crate::sim::miner::ore_scan::entity_within_cell_elevation(
+            terrain,
+            own,
+            own_on_bridge,
+            field,
+            MAX_DEPLOY_ELEVATION_DELTA,
+        ) {
+            return Ok(false);
+        }
+        let Some(spot) = find_deploy_cell(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
+            &self.interner,
+            &self.terrain_objects,
+            self.map.zone_grid.as_ref(),
+            self.map.path_grid.as_deref(),
+            terrain,
+            self.map.overlay_grid.as_ref(),
+            self.session.binary_frame(),
+            master,
+            field,
+            rules,
+        ) else {
+            return Ok(false);
+        };
+        let max_spot_dist =
+            crate::sim::miner::ore_scan::scan_cells(rules.general.slave_miner_slave_scan)
+                .max(short);
+        let spot_dist = cell_distance(
+            (spot.0 as i16).wrapping_sub(field.0 as i16),
+            (spot.1 as i16).wrapping_sub(field.1 as i16),
+        );
+        Ok(spot_dist <= max_spot_dist
+            && crate::sim::miner::ore_scan::cells_within_elevation(
+                terrain,
+                spot,
+                field,
+                MAX_DEPLOY_ELEVATION_DELTA,
+            ))
+    }
 }
 
 /// States 2 and 3's write of state 4 (frame MAX) ahead of
@@ -1396,8 +1607,9 @@ fn refinery_should_relocate(
     field: Option<(u16, u16)>,
     rules: &RuleSet,
 ) -> bool {
-    let field = field.unwrap_or((0, 0));
-    let spot = find_deploy_cell(
+    let field_opt = field;
+    let field = field_opt.unwrap_or((0, 0));
+    let spot_opt = find_deploy_cell(
         playfield_bounds,
         playfield_size_height,
         occupancy,
@@ -1413,8 +1625,8 @@ fn refinery_should_relocate(
         master,
         field,
         rules,
-    )
-    .unwrap_or((0, 0));
+    );
+    let spot = spot_opt.unwrap_or((0, 0));
     let Some(owner) = entities.get(master) else {
         return false;
     };
@@ -1426,16 +1638,61 @@ fn refinery_should_relocate(
         (spot.1 as i16).wrapping_sub(fy),
     );
     let to_own = cell_distance(own.0.wrapping_sub(fx), own.1.wrapping_sub(fy));
+    let owner_object = entity_object_type(interner, owner, rules);
     // Ares 3.0 1004D4C0 (hook 0x6B01A3): Harvester.ScanCorrection.
     let correction =
         crate::sim::miner::ore_scan::scan_cells(crate::sim::miner::ore_scan::harvester_value(
-            entities
-                .get(master)
-                .and_then(|entity| entity_object_type(interner, entity, rules)),
+            owner_object,
             crate::sim::miner::ore_scan::HarvesterKey::ScanCorrection,
             rules.general.slave_miner_scan_correction,
         ));
-    correction.wrapping_add(to_spot) < to_own
+    if correction.wrapping_add(to_spot) < to_own {
+        return true;
+    }
+    // A refinery perched on a cliff/elevated crossing above an ore field can be
+    // closer in 2D than `correction + to_spot` even though its slaves cannot
+    // reach the field without a long detour. Relocate when `real_field` is
+    // zone-reachable from `own`, `own` sits on a different cliff elevation from
+    // `real_field`, and `real_spot` lies on `real_field`'s elevation within
+    // slave harvesting range.
+    let short =
+        crate::sim::miner::ore_scan::scan_cells(crate::sim::miner::ore_scan::harvester_value(
+            owner_object,
+            crate::sim::miner::ore_scan::HarvesterKey::ShortScan,
+            rules.general.slave_miner_short_scan,
+        ));
+    let max_spot_dist =
+        crate::sim::miner::ore_scan::scan_cells(rules.general.slave_miner_slave_scan).max(short);
+    field_opt
+        .zip(spot_opt)
+        .is_some_and(|(real_field, real_spot)| {
+            if to_spot > max_spot_dist {
+                return false;
+            }
+            let own_u16 = (own.0 as u16, own.1 as u16);
+            let zone_reachable = map.zone_grid.as_ref().is_none_or(|zones| {
+                zones.can_reach(
+                    crate::rules::locomotor_type::MovementZone::Normal,
+                    own_u16,
+                    crate::sim::movement::locomotor::MovementLayer::Ground,
+                    real_field,
+                    crate::sim::movement::locomotor::MovementLayer::Ground,
+                )
+            });
+            zone_reachable
+                && !crate::sim::miner::ore_scan::cells_within_elevation(
+                    map.resolved_terrain.as_ref(),
+                    own_u16,
+                    real_field,
+                    MAX_DEPLOY_ELEVATION_DELTA,
+                )
+                && crate::sim::miner::ore_scan::cells_within_elevation(
+                    map.resolved_terrain.as_ref(),
+                    real_spot,
+                    real_field,
+                    MAX_DEPLOY_ELEVATION_DELTA,
+                )
+        })
 }
 
 /// The relocation (`0x006B01C1..0x006B01F5`): the refinery archives its
@@ -1591,12 +1848,14 @@ pub(crate) fn should_recall_slaves(
     {
         return Ok(Recall::Decided(true));
     }
-    if crate::sim::miner::ore_scan::cell_is_tiberium_land(
-        map.resolved_terrain.as_ref(),
-        map.overlay_grid.as_ref(),
-        registry,
-        cell,
-    ) {
+    if !owner.on_bridge()
+        && crate::sim::miner::ore_scan::cell_is_tiberium_land(
+            map.resolved_terrain.as_ref(),
+            map.overlay_grid.as_ref(),
+            registry,
+            cell,
+        )
+    {
         return Ok(Recall::Decided(true));
     }
     // Ares 3.0 1004D3F0 (hook 0x6B1065): the owner's Harvester.KickDelay,
@@ -1834,39 +2093,50 @@ fn find_deploy_cell(
             search.zone_check_bridge,
         )
     })?;
-    let found = nearby_passable_cell(
-        playfield_bounds,
-        playfield_size_height,
-        occupancy,
-        raw_occupation,
-        entities,
-        terrain_objects,
-        zone_grid,
-        path_grid,
-        resolved_terrain,
-        overlays,
-        binary_frame,
-        search.seed,
-        NearbyArgs {
-            passability: PassabilityArgs {
-                speed_type: search.speed_type,
-                // A DWORD -1 disables the comparison; FNPC turns a raw
-                // 0xFFFF into -1 as well (`find_nearby_cell`).
-                required_zone_id: Some(zone),
-                movement_zone: search.movement_zone,
-                bridge_aware_zone: search.bridge_aware,
+    let run_search = |check_height| {
+        nearby_passable_cell(
+            playfield_bounds,
+            playfield_size_height,
+            occupancy,
+            raw_occupation,
+            entities,
+            terrain_objects,
+            zone_grid,
+            path_grid,
+            resolved_terrain,
+            overlays,
+            binary_frame,
+            search.seed,
+            NearbyArgs {
+                passability: PassabilityArgs {
+                    speed_type: search.speed_type,
+                    // A DWORD -1 disables the comparison; FNPC turns a raw
+                    // 0xFFFF into -1 as well (`find_nearby_cell`).
+                    required_zone_id: Some(zone),
+                    movement_zone: search.movement_zone,
+                    bridge_aware_zone: search.bridge_aware,
+                },
+                footprint: NearbyFootprint::new(search.footprint.0, search.footprint.1),
+                allow_bridge_cells: search.allow_bridge_cells,
+                check_height,
+                require_burrowable: false,
+                check_occupancy: search.check_occupancy,
+                target_cell: Some(search.target),
+                options: NearbySearchOptions {
+                    reject_any_overlay: search.reject_any_overlay,
+                },
             },
-            footprint: NearbyFootprint::new(search.footprint.0, search.footprint.1),
-            allow_bridge_cells: search.allow_bridge_cells,
-            check_height: search.check_height,
-            require_burrowable: false,
-            check_occupancy: search.check_occupancy,
-            target_cell: Some(search.target),
-            options: NearbySearchOptions {
-                reject_any_overlay: search.reject_any_overlay,
-            },
-        },
-    )?;
+        )
+    };
+    // On maps with cliffs, prefer a deploy site at the ore field's own
+    // elevation (`|seed_level - candidate_level| < 2`) so Slave Miners do not
+    // deploy atop elevated crossings/cliffs overlooking a valley ore field,
+    // falling back to the unrestricted native search only if none exists.
+    let found = if terrain_has_cliff_elevation(resolved_terrain) {
+        run_search(true).or_else(|| run_search(search.check_height))
+    } else {
+        run_search(search.check_height)
+    }?;
     Some((
         found.0 + u16::from(foundation.0 > 2),
         found.1 + u16::from(foundation.1 > 2),
@@ -2395,6 +2665,7 @@ pub(crate) fn infantry_mission_harvest(
     let cell = (entity.position.rx(), entity.position.ry());
     let doing = entity.mission_leaf.as_infantry().map(|leaf| leaf.doing());
     if storage != 0
+        && !entity.on_bridge()
         && crate::sim::miner::ore_scan::cell_is_tiberium_land(
             map.resolved_terrain.as_ref(),
             map.overlay_grid.as_ref(),
