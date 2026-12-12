@@ -2123,6 +2123,7 @@ fn commit_entity(
             } else {
                 attacker_id
             };
+            let mut wasm_retaliate = None;
             let retaliates = attacker_id != RAD_NO_ATTACKER && {
                 #[cfg(any(test, feature = "test-support"))]
                 death
@@ -2150,7 +2151,7 @@ fn commit_entity(
                     attacker_id,
                 );
                 // Wasm module `Retaliate` (`ext_modules::control`).
-                crate::sim::ext_modules::retaliate_ask(
+                wasm_retaliate = crate::sim::ext_modules::retaliate_ask(
                     &world.trigger_runtime,
                     &world.interner,
                     rules,
@@ -2159,8 +2160,8 @@ fn commit_entity(
                     event.warhead_ref,
                     native,
                 )
-                .and_then(|ask| world.decide(rules, ask).answer)
-                .map_or(native, |answer| answer == 1)
+                .and_then(|ask| world.decide(rules, ask).answer);
+                wasm_retaliate.map_or(native, |answer| answer == 1)
             };
             if retaliates
                 && retaliation_reaches(
@@ -2185,6 +2186,64 @@ fn commit_entity(
             {
                 world.override_mission_on_damage_response(target_id, attacker_id, rules);
                 world.apply_call_follow_ups(rules, run.effects());
+            } else if !retaliates
+                && wasm_retaliate != Some(0)
+                && attacker_id != RAD_NO_ATTACKER
+                && combat_targeting::slave_miner_should_return_fire(
+                    &world.substrate.occupancy,
+                    &world.substrate.entities,
+                    &world.substrate.slave_managers,
+                    &world.bombs,
+                    &world.substrate.voxel_anims,
+                    &world.interner,
+                    &world.terrain_objects,
+                    &world.session,
+                    &world.fog,
+                    &world.house_alliances,
+                    &world.active_wave_links,
+                    &world.houses,
+                    world.map.resolved_terrain.as_ref(),
+                    world.map.overlay_grid.as_ref(),
+                    &world.power_states,
+                    rules,
+                    target_id,
+                    attacker_id,
+                )
+            {
+                let _ = crate::sim::mission::authority::leave_target_represented(
+                    &world.substrate.entities,
+                    &mut world.substrate.call_follow_ups,
+                    &world.substrate.voxel_anims,
+                    &world.interner,
+                    &world.terrain_objects,
+                    &world.session,
+                    &world.house_alliances,
+                    &world.houses,
+                    world.map.resolved_terrain.as_ref(),
+                    world.map.overlay_grid.as_ref(),
+                    target_id,
+                    Some(TargetKind::Entity(attacker_id)),
+                    rules,
+                    true,
+                );
+                world.apply_call_follow_ups(rules, run.effects());
+                // Mark mobile Slave Miners' return-fire target as passively
+                // acquired so `retaliate_and_scan` drops it once out of range
+                // (`FireError::Range`) and off-mission clears drop it on
+                // `Unload`/`Stop`/`Sleep`.
+                if world
+                    .substrate
+                    .entities
+                    .get(target_id)
+                    .is_some_and(|entity| {
+                        entity.category() == EntityCategory::Unit
+                            && entity.attack_target.target()
+                                == Some(TargetKind::Entity(attacker_id))
+                    })
+                    && let Some(scan) = world.substrate.entities.passive_scan_mut(target_id)
+                {
+                    scan.mark_acquired();
+                }
             }
             let retaliation = if retaliates {
                 DamageRetaliation::Accepted
